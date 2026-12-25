@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use crate::backlight::{snap_pct_5, Backlight, BRIGHTNESS_FALLBACK_PCT};
 use crate::cpufreq::CpuFreq;
-use crate::input::{is_manual_inhibit, is_mpv_running, set_manual_inhibit};
+use crate::input::{
+    is_manual_inhibit, is_mpv_running, set_device_enabled, set_manual_inhibit, InputDevice,
+};
 
 pub const SOCK_FILE: &str = "/run/ns_powerd.sock";
 
@@ -63,10 +65,68 @@ fn extract_bool_field(json: &str, key: &str) -> Option<bool> {
     }
 }
 
+fn extract_string_field(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let rest = &json[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let val_str = rest[colon + 1..].trim_start();
+    let inner = val_str.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn encode_devices_json(devices: &[InputDevice]) -> String {
+    let mut items = Vec::new();
+    let mut seen_names = Vec::new();
+    for d in devices {
+        if seen_names.contains(&d.dev_name) {
+            continue;
+        }
+        seen_names.push(d.dev_name.clone());
+        let esc_name = escape_json_str(&d.dev_name);
+        let kind = d.kind;
+        let en = d.enabled;
+        items.push(format!(
+            "{{\"name\":\"{esc_name}\",\"kind\":\"{kind}\",\"enabled\":{en}}}"
+        ));
+    }
+    format!("[{}]", items.join(","))
+}
+
 pub fn handle_socket_clients(
     listener: &UnixListener,
     backlight: &mut Option<Backlight>,
     cpufreq: &CpuFreq,
+    devices: &mut Vec<InputDevice>,
     last_temp_c: Option<i32>,
     in_sleep: &mut bool,
     last_activity: &mut Instant,
@@ -118,6 +178,13 @@ pub fn handle_socket_clients(
                     *last_activity = Instant::now();
                 }
             }
+        } else if req.contains("\"set_device\"") {
+            if let (Some(name), Some(en)) = (
+                extract_string_field(req, "name"),
+                extract_bool_field(req, "enabled"),
+            ) {
+                set_device_enabled(devices, &name, en);
+            }
         }
 
         let b_pct = backlight
@@ -132,9 +199,10 @@ pub fn handle_socket_clients(
         };
         let freq_mhz = cpufreq.current_limit_khz / 1000;
         let pid = std::process::id();
+        let devs_json = encode_devices_json(devices);
 
         let resp = format!(
-            "{{\"brightness\":{b_pct},\"inhibit\":{manual_inh},\"mpv\":{mpv_inh},\"temp_c\":{temp_json},\"freq_mhz\":{freq_mhz},\"pid\":{pid}}}\n"
+            "{{\"brightness\":{b_pct},\"inhibit\":{manual_inh},\"mpv\":{mpv_inh},\"temp_c\":{temp_json},\"freq_mhz\":{freq_mhz},\"pid\":{pid},\"devices\":{devs_json}}}\n"
         );
         let _ = stream.write_all(resp.as_bytes());
     }

@@ -65,11 +65,11 @@ fn main() -> io::Result<()> {
     })
     .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
 
-    let mut input_fds = open_input_devices();
-    if input_fds.is_empty() {
+    let mut input_devs = open_input_devices();
+    if input_devs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "Не найдено ни одного устройства ввода (нужны права root)",
+            "Не найдено ни одной физической клавиатуры или мыши (нужны права root)",
         ));
     }
 
@@ -87,10 +87,16 @@ fn main() -> io::Result<()> {
     println!(
         "[init] ns_powerd запущен (PID {}, устройств ввода: {}, сокет: {}, датчик: {})",
         std::process::id(),
-        input_fds.len(),
+        input_devs.len(),
         SOCK_FILE,
         temp_sensor.path_display
     );
+    for dev in &input_devs {
+        println!(
+            "[init]   [{}] {} -> {} (вкл={})",
+            dev.kind, dev.event_name, dev.dev_name, dev.enabled
+        );
+    }
 
     while RUNNING.load(Ordering::SeqCst) {
         let wait_ms = if in_sleep {
@@ -104,13 +110,14 @@ fn main() -> io::Result<()> {
             }
         };
 
-        let (input_active, sock_ready) = wait_events(&mut input_fds, &sock.listener, wait_ms);
+        let (input_source, sock_ready) = wait_events(&mut input_devs, &sock.listener, wait_ms);
 
         if sock_ready {
             handle_socket_clients(
                 &sock.listener,
                 &mut backlight,
                 &cpufreq,
+                &mut input_devs,
                 last_temp_c,
                 &mut in_sleep,
                 &mut last_activity,
@@ -132,9 +139,10 @@ fn main() -> io::Result<()> {
             }
         }
 
-        if input_active {
+        if let Some(src) = input_source {
             last_activity = Instant::now();
             if in_sleep {
+                println!("[sleep] выход из сна по событию от {src}");
                 in_sleep = false;
                 if let Some(ref mut bl) = backlight {
                     bl.restore();
@@ -145,6 +153,10 @@ fn main() -> io::Result<()> {
             if is_manual_inhibit() || is_mpv_running() {
                 last_activity = Instant::now();
             } else {
+                println!(
+                    "[sleep] переход в сон после {}с простоя",
+                    IDLE_TIMEOUT.as_secs()
+                );
                 in_sleep = true;
                 if let Some(ref mut bl) = backlight {
                     bl.turn_off();
