@@ -135,6 +135,12 @@ pub fn handle_socket_clients(
         let mut stream: UnixStream = match listener.accept() {
             Ok((s, _)) => s,
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(ref e)
+                if e.kind() == io::ErrorKind::Interrupted
+                    || e.kind() == io::ErrorKind::ConnectionAborted =>
+            {
+                continue
+            }
             Err(_) => break,
         };
 
@@ -152,6 +158,8 @@ pub fn handle_socket_clients(
         if req.is_empty() {
             continue;
         }
+
+        let is_status = req.contains("\"status\"");
 
         if req.contains("\"set_brightness\"") {
             if let Some(pct) = extract_i64_field(req, "pct") {
@@ -192,14 +200,18 @@ pub fn handle_socket_clients(
             .map(|b| b.current_pct())
             .unwrap_or(BRIGHTNESS_FALLBACK_PCT);
         let manual_inh = is_manual_inhibit();
-        let mpv_inh = is_mpv_running();
+        let mpv_inh = if is_status { is_mpv_running() } else { false };
         let temp_json = match last_temp_c {
             Some(t) => t.to_string(),
             None => "null".to_string(),
         };
         let freq_mhz = cpufreq.current_limit_khz / 1000;
         let pid = std::process::id();
-        let devs_json = encode_devices_json(devices);
+        let devs_json = if is_status {
+            encode_devices_json(devices)
+        } else {
+            "[]".to_string()
+        };
 
         let resp = format!(
             "{{\"brightness\":{b_pct},\"inhibit\":{manual_inh},\"mpv\":{mpv_inh},\"temp_c\":{temp_json},\"freq_mhz\":{freq_mhz},\"pid\":{pid},\"devices\":{devs_json}}}\n"
