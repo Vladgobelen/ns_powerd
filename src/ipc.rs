@@ -1,4 +1,4 @@
-//! Управляющий Unix-сокет `/run/ns_powerd.sock` и обработка команд виджета яркости.
+//! Управляющий Unix-сокет `/run/ns_powerd.sock`: управление яркостью, таймаутом сна и телеметрия CPU.
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
@@ -8,11 +8,159 @@ use std::time::{Duration, Instant};
 
 use crate::backlight::{snap_pct_5, Backlight, BRIGHTNESS_FALLBACK_PCT};
 use crate::cpufreq::CpuFreq;
-use crate::input::{
-    is_manual_inhibit, is_mpv_running, set_device_enabled, set_manual_inhibit, InputDevice,
-};
 
 pub const SOCK_FILE: &str = "/run/ns_powerd.sock";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DimPhase {
+    Idle,
+    Dimming,
+    Dimmed,
+    Restoring,
+}
+
+pub struct IdleController {
+    pub timeout_sec: u64,
+    pub inhibit: bool,
+    pub phase: DimPhase,
+    pub last_activity: Instant,
+    pub saved_pct: u64,
+    pub target_pct: u64,
+    pub anim_step: u32,
+}
+
+impl IdleController {
+    pub fn new(initial_pct: u64) -> Self {
+        let base = if initial_pct > 5 {
+            initial_pct
+        } else {
+            BRIGHTNESS_FALLBACK_PCT
+        };
+        Self {
+            timeout_sec: 60,
+            inhibit: false,
+            phase: DimPhase::Idle,
+            last_activity: Instant::now(),
+            saved_pct: base,
+            target_pct: base,
+            anim_step: 0,
+        }
+    }
+
+    pub fn notify_activity(&mut self, backlight: &mut Option<Backlight>, screen_off: &mut bool) {
+        self.last_activity = Instant::now();
+        if matches!(self.phase, DimPhase::Dimmed | DimPhase::Dimming) {
+            if *screen_off {
+                *screen_off = false;
+                if let Some(ref mut bl) = backlight {
+                    bl.set_pct(5);
+                }
+            }
+            let cur = backlight
+                .as_mut()
+                .map(|b| b.current_pct())
+                .unwrap_or(5);
+            self.target_pct = snap_pct_5(if self.saved_pct > 5 {
+                self.saved_pct as i64
+            } else {
+                BRIGHTNESS_FALLBACK_PCT as i64
+            });
+            if cur >= self.target_pct {
+                self.phase = DimPhase::Idle;
+                self.anim_step = 0;
+            } else {
+                self.phase = DimPhase::Restoring;
+                self.anim_step = 0;
+            }
+        }
+    }
+
+    pub fn on_manual_brightness(&mut self, new_pct: u64) {
+        self.last_activity = Instant::now();
+        if new_pct > 5 {
+            self.saved_pct = new_pct;
+        }
+        self.phase = DimPhase::Idle;
+        self.anim_step = 0;
+    }
+
+    pub fn step(&mut self, backlight: &mut Option<Backlight>, screen_off: &mut bool) {
+        if self.inhibit {
+            self.last_activity = Instant::now();
+            if matches!(self.phase, DimPhase::Dimmed | DimPhase::Dimming) {
+                self.notify_activity(backlight, screen_off);
+            }
+            return;
+        }
+
+        match self.phase {
+            DimPhase::Idle => {
+                let timeout = Duration::from_secs(self.timeout_sec.max(1));
+                if self.last_activity.elapsed() >= timeout {
+                    let cur = backlight
+                        .as_mut()
+                        .map(|b| b.current_pct())
+                        .unwrap_or(BRIGHTNESS_FALLBACK_PCT);
+                    self.saved_pct = if cur > 5 { cur } else { BRIGHTNESS_FALLBACK_PCT };
+                    self.phase = DimPhase::Dimming;
+                    self.anim_step = 0;
+                }
+            }
+            DimPhase::Dimming => {
+                self.anim_step += 1;
+                let cur = backlight.as_mut().map(|b| b.current_pct()).unwrap_or(5);
+                if cur <= 5 || self.anim_step > 20 {
+                    *screen_off = true;
+                    if let Some(ref mut bl) = backlight {
+                        bl.turn_off();
+                    }
+                    self.phase = DimPhase::Dimmed;
+                    return;
+                }
+                let next = snap_pct_5(cur as i64 - 5);
+                if let Some(ref mut bl) = backlight {
+                    bl.set_pct(next);
+                }
+            }
+            DimPhase::Dimmed => {}
+            DimPhase::Restoring => {
+                self.anim_step += 1;
+                let cur = backlight
+                    .as_mut()
+                    .map(|b| b.current_pct())
+                    .unwrap_or(self.target_pct);
+                if cur >= self.target_pct || self.anim_step > 20 {
+                    self.phase = DimPhase::Idle;
+                    self.last_activity = Instant::now();
+                    return;
+                }
+                let next = snap_pct_5((cur as i64 + 5).min(self.target_pct as i64));
+                if let Some(ref mut bl) = backlight {
+                    bl.set_pct(next);
+                }
+                if next >= self.target_pct || self.anim_step >= 20 {
+                    self.phase = DimPhase::Idle;
+                    self.last_activity = Instant::now();
+                }
+            }
+        }
+    }
+
+    pub fn next_poll_ms(&self) -> u16 {
+        match self.phase {
+            DimPhase::Dimming | DimPhase::Restoring => 40,
+            DimPhase::Dimmed => 5000,
+            DimPhase::Idle => {
+                if self.inhibit {
+                    return 5000;
+                }
+                let timeout = Duration::from_secs(self.timeout_sec.max(1));
+                let rem = timeout.saturating_sub(self.last_activity.elapsed());
+                rem.as_millis().clamp(50, 5000) as u16
+            }
+        }
+    }
+}
 
 pub struct ControlSocket {
     pub listener: UnixListener,
@@ -65,71 +213,13 @@ fn extract_bool_field(json: &str, key: &str) -> Option<bool> {
     }
 }
 
-fn extract_string_field(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = &json[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    let val_str = rest[colon + 1..].trim_start();
-    let inner = val_str.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in inner.chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return Some(out);
-        } else {
-            out.push(ch);
-        }
-    }
-    None
-}
-
-fn escape_json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn encode_devices_json(devices: &[InputDevice]) -> String {
-    let mut items = Vec::new();
-    let mut seen_names = Vec::new();
-    for d in devices {
-        if seen_names.contains(&d.dev_name) {
-            continue;
-        }
-        seen_names.push(d.dev_name.clone());
-        let esc_name = escape_json_str(&d.dev_name);
-        let kind = d.kind;
-        let en = d.enabled;
-        items.push(format!(
-            "{{\"name\":\"{esc_name}\",\"kind\":\"{kind}\",\"enabled\":{en}}}"
-        ));
-    }
-    format!("[{}]", items.join(","))
-}
-
 pub fn handle_socket_clients(
     listener: &UnixListener,
     backlight: &mut Option<Backlight>,
     cpufreq: &CpuFreq,
-    devices: &mut Vec<InputDevice>,
     last_temp_c: Option<i32>,
-    in_sleep: &mut bool,
-    last_activity: &mut Instant,
+    screen_off: &mut bool,
+    idle_ctrl: &mut IdleController,
 ) {
     loop {
         let mut stream: UnixStream = match listener.accept() {
@@ -159,62 +249,70 @@ pub fn handle_socket_clients(
             continue;
         }
 
-        let is_status = req.contains("\"status\"");
-
         if req.contains("\"set_brightness\"") {
             if let Some(pct) = extract_i64_field(req, "pct") {
-                *last_activity = Instant::now();
-                *in_sleep = false;
+                *screen_off = false;
+                let snapped = snap_pct_5(pct);
                 if let Some(ref mut bl) = backlight {
-                    bl.set_pct(snap_pct_5(pct));
+                    bl.set_pct(snapped);
                 }
+                idle_ctrl.on_manual_brightness(snapped);
             }
         } else if req.contains("\"step_brightness\"") {
             if let Some(delta) = extract_i64_field(req, "delta") {
-                *last_activity = Instant::now();
-                *in_sleep = false;
+                *screen_off = false;
                 if let Some(ref mut bl) = backlight {
                     let cur = snap_pct_5(bl.current_pct() as i64) as i64;
                     let step = if delta >= 0 { 5 } else { -5 };
-                    bl.set_pct(snap_pct_5(cur + step));
+                    let next = snap_pct_5(cur + step);
+                    bl.set_pct(next);
+                    idle_ctrl.on_manual_brightness(next);
                 }
             }
-        } else if req.contains("\"set_inhibit\"") {
-            if let Some(en) = extract_bool_field(req, "enabled") {
-                set_manual_inhibit(en);
-                if en {
-                    *last_activity = Instant::now();
+        } else if req.contains("\"set_idle_config\"") {
+            if let Some(sec) = extract_i64_field(req, "timeout_sec") {
+                idle_ctrl.timeout_sec = sec.max(1) as u64;
+            }
+            if let Some(inh) = extract_bool_field(req, "inhibit") {
+                idle_ctrl.inhibit = inh;
+                if inh {
+                    idle_ctrl.notify_activity(backlight, screen_off);
                 }
             }
-        } else if req.contains("\"set_device\"") {
-            if let (Some(name), Some(en)) = (
-                extract_string_field(req, "name"),
-                extract_bool_field(req, "enabled"),
-            ) {
-                set_device_enabled(devices, &name, en);
+        } else if req.contains("\"set_screen_off\"") {
+            if let Some(off) = extract_bool_field(req, "off") {
+                if off && !*screen_off {
+                    *screen_off = true;
+                    if let Some(ref mut bl) = backlight {
+                        bl.turn_off();
+                    }
+                } else if !off && *screen_off {
+                    *screen_off = false;
+                    if let Some(ref mut bl) = backlight {
+                        bl.restore();
+                    }
+                }
             }
         }
 
-        let b_pct = backlight
-            .as_mut()
-            .map(|b| b.current_pct())
-            .unwrap_or(BRIGHTNESS_FALLBACK_PCT);
-        let manual_inh = is_manual_inhibit();
-        let mpv_inh = if is_status { is_mpv_running() } else { false };
+        let b_pct = if *screen_off {
+            0
+        } else {
+            backlight
+                .as_mut()
+                .map(|b| b.current_pct())
+                .unwrap_or(BRIGHTNESS_FALLBACK_PCT)
+        };
         let temp_json = match last_temp_c {
             Some(t) => t.to_string(),
             None => "null".to_string(),
         };
         let freq_mhz = cpufreq.current_limit_khz / 1000;
         let pid = std::process::id();
-        let devs_json = if is_status {
-            encode_devices_json(devices)
-        } else {
-            "[]".to_string()
-        };
+        let off_flag = *screen_off;
 
         let resp = format!(
-            "{{\"brightness\":{b_pct},\"inhibit\":{manual_inh},\"mpv\":{mpv_inh},\"temp_c\":{temp_json},\"freq_mhz\":{freq_mhz},\"pid\":{pid},\"devices\":{devs_json}}}\n"
+            "{{\"brightness\":{b_pct},\"screen_off\":{off_flag},\"temp_c\":{temp_json},\"freq_mhz\":{freq_mhz},\"pid\":{pid}}}\n"
         );
         let _ = stream.write_all(resp.as_bytes());
     }

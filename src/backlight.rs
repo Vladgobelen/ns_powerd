@@ -1,10 +1,9 @@
-//! Управление яркостью подсветки `/sys/class/backlight` (шаг 5%).
+//! Управление яркостью подсветки `/sys/class/backlight` (шаг 5% и выключение/восстановление по IPC).
 
 use std::fs;
 use std::path::PathBuf;
 
 pub const BRIGHTNESS_FALLBACK_PCT: u64 = 60;
-const BRIGHTNESS_OFF_PCT: u64 = 0;
 
 pub fn snap_pct_5(pct: i64) -> u64 {
     let snapped = ((pct + 2) / 5) * 5;
@@ -20,27 +19,34 @@ pub struct Backlight {
 
 impl Backlight {
     pub fn detect() -> Option<Self> {
+        let mut best: Option<(u64, PathBuf)> = None;
         for entry in fs::read_dir("/sys/class/backlight").ok()?.flatten() {
             let dir = entry.path();
             let max_str = fs::read_to_string(dir.join("max_brightness")).ok()?;
             let max_val = max_str.trim().parse::<u64>().ok()?;
             if max_val > 0 {
                 let b_path = dir.join("brightness");
-                let cur_raw = fs::read_to_string(&b_path)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .unwrap_or((max_val * BRIGHTNESS_FALLBACK_PCT) / 100);
-                let raw_pct = ((cur_raw * 100 + max_val / 2) / max_val) as i64;
-                let pct = snap_pct_5(raw_pct);
-                return Some(Self {
-                    brightness_path: b_path,
-                    max_brightness: max_val,
-                    saved_raw: None,
-                    last_pct: pct,
-                });
+                if fs::OpenOptions::new().write(true).open(&b_path).is_ok() {
+                    if best.as_ref().map(|(m, _)| max_val > *m).unwrap_or(true) {
+                        best = Some((max_val, b_path));
+                    }
+                }
             }
         }
-        None
+
+        let (max_val, b_path) = best?;
+        let cur_raw = fs::read_to_string(&b_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or((max_val * BRIGHTNESS_FALLBACK_PCT) / 100);
+        let raw_pct = ((cur_raw * 100 + max_val / 2) / max_val) as i64;
+        let pct = snap_pct_5(raw_pct);
+        Some(Self {
+            brightness_path: b_path,
+            max_brightness: max_val,
+            saved_raw: None,
+            last_pct: pct,
+        })
     }
 
     fn read_raw(&self) -> Option<u64> {
@@ -78,13 +84,14 @@ impl Backlight {
                 self.saved_raw = Some(cur);
             }
         }
-        let raw = (self.max_brightness * BRIGHTNESS_OFF_PCT) / 100;
-        let _ = fs::write(&self.brightness_path, format!("{raw}\n"));
+        let _ = fs::write(&self.brightness_path, "0\n");
     }
 
     pub fn restore(&mut self) {
         let fallback = (self.max_brightness * BRIGHTNESS_FALLBACK_PCT) / 100;
         let target = self.saved_raw.take().unwrap_or(fallback).max(1);
         let _ = fs::write(&self.brightness_path, format!("{target}\n"));
+        let raw_pct = ((target * 100 + self.max_brightness / 2) / self.max_brightness) as i64;
+        self.last_pct = snap_pct_5(raw_pct);
     }
 }
