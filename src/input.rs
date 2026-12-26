@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 
@@ -13,7 +13,6 @@ use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 const INHIBIT_FILE: &str = "/tmp/ns_powerd_inhibit";
 const IGNORED_FILE: &str = "/tmp/ns_powerd_ignored_devices";
 
-// Коды событий из <linux/input-event-codes.h>
 const EV_KEY: u16 = 0x01;
 const EV_REL: u16 = 0x02;
 const EV_ABS: u16 = 0x03;
@@ -58,7 +57,6 @@ fn has_bit(words_le: &[u64], code: usize) -> bool {
 }
 
 fn classify_device(sys_dev: &Path, dev_name: &str) -> Option<&'static str> {
-    // Виртуальные устройства (uinput / nskbd) не имеют физического пути phys
     let phys = fs::read_to_string(sys_dev.join("phys")).unwrap_or_default();
     if phys.trim().is_empty() {
         return None;
@@ -216,7 +214,6 @@ pub fn set_manual_inhibit(enabled: bool) {
     }
 }
 
-/// Проверка буфера прочитанных `struct input_event` (24 байта на 64-bit Linux).
 fn buffer_has_user_input(buf: &[u8]) -> bool {
     const EVENT_SIZE: usize = 24;
     for chunk in buf.chunks_exact(EVENT_SIZE) {
@@ -228,33 +225,35 @@ fn buffer_has_user_input(buf: &[u8]) -> bool {
     false
 }
 
-/// Ожидание событий ввода или сокета. Возвращает `(описание_активного_устройства, сокет_готов)`.
+/// Ожидание событий ввода, сокета или таймера (`PollTimeout::NONE`, без busy-loop).
 pub fn wait_events(
     devices: &mut Vec<InputDevice>,
     sock: &UnixListener,
-    timeout_ms: i32,
-) -> (Option<String>, bool) {
-    let mut pfds: Vec<PollFd<'_>> = Vec::with_capacity(devices.len() + 1);
+    timer_fd: BorrowedFd<'_>,
+) -> (Option<String>, bool, bool) {
+    let mut pfds: Vec<PollFd<'_>> = Vec::with_capacity(devices.len() + 2);
     for dev in devices.iter() {
         pfds.push(PollFd::new(dev.fd.as_fd(), PollFlags::POLLIN));
     }
     let sock_idx = pfds.len();
     pfds.push(PollFd::new(sock.as_fd(), PollFlags::POLLIN));
+    let timer_idx = pfds.len();
+    pfds.push(PollFd::new(timer_fd, PollFlags::POLLIN));
 
-    let timeout = if timeout_ms < 0 {
-        PollTimeout::NONE
-    } else {
-        PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::ZERO)
-    };
-    let ret = match poll(&mut pfds, timeout) {
+    let ret = match poll(&mut pfds, PollTimeout::NONE) {
         Ok(n) => n,
-        Err(_) => return (None, false),
+        Err(_) => return (None, false, false),
     };
     if ret <= 0 {
-        return (None, false);
+        return (None, false, false);
     }
 
     let got_sock = pfds[sock_idx]
+        .revents()
+        .map(|r| r.contains(PollFlags::POLLIN))
+        .unwrap_or(false);
+
+    let got_timer = pfds[timer_idx]
         .revents()
         .map(|r| r.contains(PollFlags::POLLIN))
         .unwrap_or(false);
@@ -270,11 +269,7 @@ pub fn wait_events(
                 continue;
             }
             if rev.contains(PollFlags::POLLIN) {
-                let mut f = match devices[i].fd.try_clone() {
-                    Ok(c) => File::from(c),
-                    Err(_) => continue,
-                };
-                while let Ok(n) = f.read(&mut buf) {
+                while let Ok(n) = nix::unistd::read(&devices[i].fd, &mut buf) {
                     if n == 0 {
                         break;
                     }
@@ -297,5 +292,5 @@ pub fn wait_events(
         devices.remove(idx);
     }
 
-    (active_dev, got_sock)
+    (active_dev, got_sock, got_timer)
 }

@@ -8,10 +8,13 @@ mod thermal;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use nix::fcntl::{Flock, FlockArg};
+use nix::sys::time::TimeSpec;
+use nix::sys::timerfd::{ClockId, Expiration, TimerFd, TimerFlags, TimerSetTimeFlags};
 
 use backlight::Backlight;
 use cpufreq::CpuFreq;
@@ -21,7 +24,7 @@ use thermal::{PkgTempSensor, TEMP_HIGH_MC, TEMP_LOW_MC};
 
 const LOCK_FILE: &str = "/run/ns_powerd.lock";
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const TEMP_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const TEMP_POLL_INTERVAL: TimeSpec = TimeSpec::new(3, 0);
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -57,6 +60,17 @@ impl Drop for InstanceLock {
     }
 }
 
+fn arm_periodic_timer(tfd: &TimerFd) {
+    let _ = tfd.set(
+        Expiration::IntervalDelayed(TimeSpec::new(0, 1_000_000), TEMP_POLL_INTERVAL),
+        TimerSetTimeFlags::empty(),
+    );
+}
+
+fn disarm_timer(tfd: &TimerFd) {
+    let _ = tfd.unset();
+}
+
 fn main() -> io::Result<()> {
     let _lock = InstanceLock::acquire()?;
     let sock = ControlSocket::bind()?;
@@ -77,8 +91,14 @@ fn main() -> io::Result<()> {
     let mut backlight = Backlight::detect();
     let mut cpufreq = CpuFreq::detect();
 
+    let tfd = TimerFd::new(
+        ClockId::CLOCK_MONOTONIC,
+        TimerFlags::TFD_NONBLOCK | TimerFlags::TFD_CLOEXEC,
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    arm_periodic_timer(&tfd);
+
     let mut last_activity = Instant::now();
-    let mut last_temp_check = Instant::now() - TEMP_POLL_INTERVAL;
     let mut last_temp_c: Option<i32> = None;
     let mut in_sleep = false;
     let mut temp_throttled = false;
@@ -99,20 +119,11 @@ fn main() -> io::Result<()> {
     }
 
     while RUNNING.load(Ordering::SeqCst) {
-        let wait_ms = if in_sleep {
-            -1
-        } else {
-            let since_temp = last_temp_check.elapsed();
-            if since_temp >= TEMP_POLL_INTERVAL {
-                0
-            } else {
-                (TEMP_POLL_INTERVAL - since_temp).as_millis() as i32
-            }
-        };
-
-        let (input_source, sock_ready) = wait_events(&mut input_devs, &sock.listener, wait_ms);
+        let (input_source, sock_ready, timer_ready) =
+            wait_events(&mut input_devs, &sock.listener, tfd.as_fd());
 
         if sock_ready {
+            let was_sleep = in_sleep;
             handle_socket_clients(
                 &sock.listener,
                 &mut backlight,
@@ -122,19 +133,24 @@ fn main() -> io::Result<()> {
                 &mut in_sleep,
                 &mut last_activity,
             );
+            if was_sleep && !in_sleep {
+                arm_periodic_timer(&tfd);
+            }
             cpufreq.apply_effective(in_sleep, temp_throttled);
         }
 
-        if !in_sleep && last_temp_check.elapsed() >= TEMP_POLL_INTERVAL {
-            last_temp_check = Instant::now();
-            if let Some(temp_mc) = temp_sensor.read_mc() {
-                last_temp_c = Some((temp_mc + 500) / 1000);
-                if !temp_throttled && temp_mc >= TEMP_HIGH_MC {
-                    temp_throttled = true;
-                    cpufreq.apply_effective(in_sleep, temp_throttled);
-                } else if temp_throttled && temp_mc < TEMP_LOW_MC {
-                    temp_throttled = false;
-                    cpufreq.apply_effective(in_sleep, temp_throttled);
+        if timer_ready {
+            let _ = tfd.wait();
+            if !in_sleep {
+                if let Some(temp_mc) = temp_sensor.read_mc() {
+                    last_temp_c = Some((temp_mc + 500) / 1000);
+                    if !temp_throttled && temp_mc >= TEMP_HIGH_MC {
+                        temp_throttled = true;
+                        cpufreq.apply_effective(in_sleep, temp_throttled);
+                    } else if temp_throttled && temp_mc < TEMP_LOW_MC {
+                        temp_throttled = false;
+                        cpufreq.apply_effective(in_sleep, temp_throttled);
+                    }
                 }
             }
         }
@@ -144,6 +160,7 @@ fn main() -> io::Result<()> {
             if in_sleep {
                 println!("[sleep] выход из сна по событию от {src}");
                 in_sleep = false;
+                arm_periodic_timer(&tfd);
                 if let Some(ref mut bl) = backlight {
                     bl.restore();
                 }
@@ -158,6 +175,7 @@ fn main() -> io::Result<()> {
                     IDLE_TIMEOUT.as_secs()
                 );
                 in_sleep = true;
+                disarm_timer(&tfd);
                 if let Some(ref mut bl) = backlight {
                     bl.turn_off();
                 }
