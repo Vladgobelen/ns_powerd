@@ -4,11 +4,8 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::net::UnixListener;
+use std::os::fd::OwnedFd;
 use std::path::Path;
-
-use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 
 const INHIBIT_FILE: &str = "/tmp/ns_powerd_inhibit";
 const IGNORED_FILE: &str = "/tmp/ns_powerd_ignored_devices";
@@ -254,91 +251,4 @@ pub fn drain_all_inputs(devices: &mut Vec<InputDevice>) -> Option<String> {
     }
 
     active_dev
-}
-
-pub fn wait_events(
-    devices: &mut Vec<InputDevice>,
-    sock: &UnixListener,
-    timer_fd: BorrowedFd<'_>,
-    watch_inputs: bool,
-) -> (Option<String>, bool, bool) {
-    let mut pfds: Vec<PollFd<'_>> = Vec::with_capacity(devices.len() + 2);
-    let dev_count = if watch_inputs {
-        for dev in devices.iter() {
-            pfds.push(PollFd::new(dev.fd.as_fd(), PollFlags::POLLIN));
-        }
-        devices.len()
-    } else {
-        0
-    };
-
-    let sock_idx = pfds.len();
-    pfds.push(PollFd::new(sock.as_fd(), PollFlags::POLLIN));
-    let timer_idx = pfds.len();
-    pfds.push(PollFd::new(timer_fd, PollFlags::POLLIN));
-
-    let ret = match poll(&mut pfds, PollTimeout::NONE) {
-        Ok(n) => n,
-        Err(_) => return (None, false, false),
-    };
-    if ret <= 0 {
-        return (None, false, false);
-    }
-
-    let got_sock = pfds[sock_idx]
-        .revents()
-        .map(|r| r.contains(PollFlags::POLLIN))
-        .unwrap_or(false);
-
-    let got_timer = pfds[timer_idx]
-        .revents()
-        .map(|r| r.contains(PollFlags::POLLIN))
-        .unwrap_or(false);
-
-    let mut active_dev: Option<String> = None;
-    let mut dead_indices = Vec::new();
-    let mut buf = [0u8; 4096];
-
-    if watch_inputs {
-        for (i, pfd) in pfds.iter().enumerate().take(dev_count) {
-            if let Some(rev) = pfd.revents() {
-                if rev.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL) {
-                    dead_indices.push(i);
-                    continue;
-                }
-                if rev.contains(PollFlags::POLLIN) {
-                    loop {
-                        match nix::unistd::read(&devices[i].fd, &mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                if active_dev.is_none()
-                                    && devices[i].enabled
-                                    && buffer_has_user_input(&buf[..n])
-                                {
-                                    active_dev = Some(format!(
-                                        "{} ({})",
-                                        devices[i].event_name, devices[i].dev_name
-                                    ));
-                                }
-                            }
-                            Err(nix::errno::Errno::EAGAIN) | Err(nix::errno::Errno::EINTR) => {
-                                break
-                            }
-                            Err(_) => {
-                                dead_indices.push(i);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    drop(pfds);
-    for idx in dead_indices.into_iter().rev() {
-        devices.remove(idx);
-    }
-
-    (active_dev, got_sock, got_timer)
 }
