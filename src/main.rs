@@ -19,7 +19,7 @@ use backlight::{Backlight, BRIGHTNESS_FALLBACK_PCT};
 use cpufreq::CpuFreq;
 use input::InputWatcher;
 use ipc::{handle_socket_clients, ControlSocket, IdleController, SOCK_FILE};
-use thermal::{PkgTempSensor, TEMP_HIGH_MC, TEMP_LOW_MC};
+use thermal::PkgTempSensor;
 
 const LOCK_FILE: &str = "/run/ns_powerd.lock";
 const TEMP_CHECK_INTERVAL: Duration = Duration::from_secs(5);
@@ -79,10 +79,9 @@ fn main() -> io::Result<()> {
 
     let mut last_temp_check = Instant::now() - TEMP_CHECK_INTERVAL;
     let mut last_temp_c: Option<i32> = None;
-    let mut temp_throttled = false;
     let mut screen_off = false;
 
-    cpufreq.apply_effective(false, temp_throttled);
+    cpufreq.apply_effective(false);
     println!(
         "[init] ns_powerd запущен (PID {}, backlight: {}, сокет: {}, датчик: {})",
         std::process::id(),
@@ -153,7 +152,7 @@ fn main() -> io::Result<()> {
             handle_socket_clients(
                 &sock.listener,
                 &mut backlight,
-                &cpufreq,
+                &mut cpufreq,
                 last_temp_c,
                 &mut screen_off,
                 &mut idle_ctrl,
@@ -163,20 +162,14 @@ fn main() -> io::Result<()> {
         idle_ctrl.step(&mut backlight, &mut screen_off);
 
         if screen_off != prev_screen_off || sock_ready {
-            cpufreq.apply_effective(screen_off, temp_throttled);
+            cpufreq.apply_effective(screen_off);
         }
 
         if last_temp_check.elapsed() >= TEMP_CHECK_INTERVAL {
             last_temp_check = Instant::now();
             if let Some(temp_mc) = temp_sensor.read_mc() {
                 last_temp_c = Some((temp_mc + 500) / 1000);
-                if !temp_throttled && temp_mc >= TEMP_HIGH_MC {
-                    temp_throttled = true;
-                    cpufreq.apply_effective(screen_off, temp_throttled);
-                } else if temp_throttled && temp_mc < TEMP_LOW_MC {
-                    temp_throttled = false;
-                    cpufreq.apply_effective(screen_off, temp_throttled);
-                }
+                cpufreq.adjust_by_temp(temp_mc, screen_off);
             }
         }
     }

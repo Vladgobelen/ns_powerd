@@ -216,7 +216,7 @@ fn extract_bool_field(json: &str, key: &str) -> Option<bool> {
 pub fn handle_socket_clients(
     listener: &UnixListener,
     backlight: &mut Option<Backlight>,
-    cpufreq: &CpuFreq,
+    cpufreq: &mut CpuFreq,
     last_temp_c: Option<i32>,
     screen_off: &mut bool,
     idle_ctrl: &mut IdleController,
@@ -307,7 +307,9 @@ pub fn handle_socket_clients(
             Some(t) => t.to_string(),
             None => "null".to_string(),
         };
-        let freq_mhz = cpufreq.current_limit_khz / 1000;
+        let freq_mhz = cpufreq
+            .read_current_mhz()
+            .unwrap_or(cpufreq.current_limit_khz / 1000);
         let pid = std::process::id();
         let off_flag = *screen_off;
 

@@ -3,8 +3,8 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 
-pub const TEMP_HIGH_MC: i32 = 60_000;
-pub const TEMP_LOW_MC: i32 = 50_000;
+pub const TEMP_TARGET_MAX_MC: i32 = 60_000;
+pub const TEMP_TARGET_MIN_MC: i32 = 50_000;
 
 pub struct PkgTempSensor {
     file: File,
